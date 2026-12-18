@@ -1,0 +1,15 @@
+# Secrets & local config — NEVER commit
+.env
+.env.*
+!.env.example
+
+# Runtime state & trade logs
+state/
+*.log
+
+# Python environments & caches
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.DS_Store

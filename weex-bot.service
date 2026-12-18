@@ -1,0 +1,16 @@
+[Unit]
+Description=WEEX Dual-Engine Trading Bot (P2-LTF + DONCH-HTF)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/weex_dual_bot
+ExecStart=/opt/weex_dual_bot/venv/bin/python /opt/weex_dual_bot/bot.py
+Restart=always
+RestartSec=15
+EnvironmentFile=/opt/weex_dual_bot/.env
+
+[Install]
+WantedBy=multi-user.target
