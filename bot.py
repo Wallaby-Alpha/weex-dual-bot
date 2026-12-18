@@ -31,6 +31,8 @@ class DualEngineBot:
         self.store = StateStore(cfg.state_dir)
         self.universe: list[str] = []
         self.last_universe_refresh = 0.0
+        self.started_ts = time.time()
+        self.last_top_z_str = ""
 
     def refresh_universe(self):
         now = time.time()
@@ -270,14 +272,18 @@ class DualEngineBot:
             return
         log.info("--- Running [P2-LTF] 1H Cycle ---")
         klines_1h = self._fetch_all_klines("1h", limit=200)
-        exits, entries = evaluate_p2_ltf(klines_1h, self.store.state["p2_positions"], self.cfg)
+        exits, entries, top_z = evaluate_p2_ltf(klines_1h, self.store.state["p2_positions"], self.cfg)
+        self.last_top_z_str = ", ".join(f"{s.replace('USDT','')}:{z:+.2f}({g*100:.1f}%)" for s, z, g in top_z)
         for sym, reason in exits:
             self._close_p2(sym, reason)
 
         slots = self.cfg.p2_max_positions - len(self.store.state["p2_positions"])
         for cand in entries[: max(0, slots)]:
             self._open_p2(cand)
-        log.info("[P2-LTF] Cycle done | Exits: %d | Candidates: %d | Open: %d", len(exits), len(entries), len(self.store.state["p2_positions"]))
+        log.info(
+            "[P2-LTF] Cycle done | Exits: %d | Candidates: %d | Open: %d | Top |Z|: %s",
+            len(exits), len(entries), len(self.store.state["p2_positions"]), self.last_top_z_str,
+        )
 
     def run_24h_donch_cycle(self):
         if not self.cfg.enable_donch:
@@ -293,9 +299,51 @@ class DualEngineBot:
             self._open_donch(cand)
         log.info("[DONCH-HTF] Cycle done (%s) | Exits: %d | Candidates: %d | Open: %d", regime, len(exits), len(entries), len(self.store.state["donch_positions"]))
 
+    def send_status_report(self):
+        p2_lines = []
+        p2_pos = self.store.state["p2_positions"]
+        btc_book = self.client.get_book_ticker("BTCUSDT") if p2_pos else None
+        for sym, pos in p2_pos.items():
+            hrs = (time.time() - pos["opened_ts"]) / 3600.0
+            upnl_str = ""
+            alt_book = self.client.get_book_ticker(sym)
+            if alt_book and btc_book:
+                sign = 1.0 if pos["side"] == "LONG" else -1.0
+                alt_ret = (alt_book["mid"] - pos["alt_entry"]) / pos["alt_entry"]
+                btc_ret = (btc_book["mid"] - pos["btc_entry"]) / pos["btc_entry"]
+                sp_ret = sign * (alt_ret - pos["beta"] * btc_ret)
+                upnl = pos["notional_usd"] * sp_ret
+                upnl_str = f" | uPnL <code>${upnl:+.2f}</code> ({sp_ret*100:+.2f}%)"
+            p2_lines.append(f"• {pos['side']} <b>{sym}</b> ({hrs:.1f}h/{pos['max_hold_hours']}h){upnl_str}")
+
+        donch_lines = []
+        for sym, pos in self.store.state["donch_positions"].items():
+            days = (time.time() - pos["opened_ts"]) / 86400.0
+            upnl_str = ""
+            book = self.client.get_book_ticker(sym)
+            if book:
+                sign = 1.0 if pos["side"] == "LONG" else -1.0
+                ret = sign * (book["mid"] - pos["entry_px"]) / pos["entry_px"]
+                upnl = pos["notional_usd"] * ret
+                upnl_str = f" | uPnL <code>${upnl:+.2f}</code> ({ret*100:+.2f}%)"
+            donch_lines.append(f"• {pos['side']} <b>{sym}</b> ({days:.1f}d){upnl_str}")
+
+        self.tg.alert_status(
+            uptime_hrs=(time.time() - self.started_ts) / 3600.0,
+            universe_n=len(self.universe),
+            last_1h=self.store.state.get("last_1h_bar") or "—",
+            last_1d=self.store.state.get("last_1d_bar") or "—",
+            p2_lines=p2_lines,
+            donch_lines=donch_lines,
+            stats=self.store.state.get("stats", {}),
+            top_z_str=self.last_top_z_str,
+        )
+
     def run_forever(self):
         self.refresh_universe()
         self.tg.alert_startup(len(self.universe), self.cfg.enable_p2, self.cfg.enable_donch)
+        # Drain any old pending Telegram updates on startup
+        self.tg.poll_commands()
         last_stop_check = 0.0
 
         while True:
@@ -303,6 +351,11 @@ class DualEngineBot:
                 now = datetime.now(timezone.utc)
                 hour_key = now.strftime("%Y-%m-%dT%H")
                 day_key = now.strftime("%Y-%m-%d")
+
+                # Respond to /status from your phone
+                cmds = self.tg.poll_commands()
+                if "/status" in cmds:
+                    self.send_status_report()
 
                 # Refresh universe once a day
                 self.refresh_universe()
@@ -358,10 +411,20 @@ def main():
     parser = argparse.ArgumentParser(description="WEEX Dual-Engine Trading Bot")
     parser.add_argument("--once", action="store_true", help="Run one 1H + 24H + stop-check pass and exit")
     parser.add_argument("--test-telegram", action="store_true", help="Send sample [P2-LTF] and [DONCH-HTF] alerts")
+    parser.add_argument("--test-weex-auth", action="store_true", help="Verify WEEX API credentials & IP whitelist")
     args = parser.parse_args()
 
     cfg = BotConfig()
     bot = DualEngineBot(cfg)
+
+    if args.test_weex_auth:
+        res = bot.client.test_auth()
+        if res.get("ok"):
+            print("WEEX AUTH OK via", res["endpoint"])
+            print("Balance response:", str(res["data"])[:400])
+        else:
+            print("WEEX AUTH FAILED:", res.get("error"))
+        return
 
     if args.test_telegram:
         send_sample_telegram_alerts(bot.tg)

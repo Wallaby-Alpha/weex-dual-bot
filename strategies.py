@@ -15,16 +15,17 @@ def evaluate_p2_ltf(
     klines_1h: dict[str, pd.DataFrame],
     open_positions: dict[str, dict],
     cfg: BotConfig,
-) -> tuple[list[tuple[str, str]], list[dict]]:
+) -> tuple[list[tuple[str, str]], list[dict], list[tuple[str, float, float]]]:
     """
     Evaluate 1H Beta-Hedged Relative-to-BTC Mean Reversion on latest completed 1H bar.
     Returns:
       - exits: list of (symbol, reason)
       - entries: ranked list of candidate dicts
+      - top_z: top 3 closest (symbol, z, gap) for monitoring visibility
     """
     btc = klines_1h.get("BTCUSDT")
     if btc is None or len(btc) < 180:
-        return [], []
+        return [], [], []
 
     btc_c = btc["close"]
     btc_ret = btc_c.pct_change()
@@ -32,6 +33,7 @@ def evaluate_p2_ltf(
 
     exits = []
     entries = []
+    all_z = []
 
     for sym, df in klines_1h.items():
         if sym == "BTCUSDT" or len(df) < 180:
@@ -50,6 +52,7 @@ def evaluate_p2_ltf(
 
         if np.isnan(last_z) or np.isnan(last_sma) or np.isnan(last_gap):
             continue
+        all_z.append((sym, last_z, last_gap))
 
         # Check mean-reversion exit for open positions
         if sym in open_positions:
@@ -91,7 +94,8 @@ def evaluate_p2_ltf(
         })
 
     entries.sort(key=lambda x: x["score"], reverse=True)
-    return exits, entries
+    all_z.sort(key=lambda x: abs(x[1]), reverse=True)
+    return exits, entries, all_z[:3]
 
 
 def evaluate_donch_htf(

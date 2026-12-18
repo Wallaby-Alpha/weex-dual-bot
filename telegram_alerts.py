@@ -26,6 +26,7 @@ class TelegramNotifier:
         self.chat_id = cfg.tg_chat_id.strip()
         self.dry_run = cfg.dry_run
         self.enabled = bool(self.token and self.chat_id)
+        self._update_offset = 0
 
     def send(self, text: str) -> bool:
         if not self.enabled:
@@ -130,3 +131,55 @@ class TelegramNotifier:
 
     def alert_error(self, context: str, err: str):
         self.send(f"⚠️ <b>WEEX Bot Error ({context})</b>\n<code>{err[:400]}</code>")
+
+    def poll_commands(self) -> list[str]:
+        """Check for incoming Telegram commands (e.g. /status) from the authorized chat_id only."""
+        if not self.enabled:
+            return []
+        url = f"https://api.telegram.org/bot{self.token}/getUpdates"
+        params = {"timeout": 0, "allowed_updates": ["message"]}
+        if self._update_offset:
+            params["offset"] = self._update_offset
+        try:
+            r = requests.get(url, params=params, timeout=5)
+            if r.status_code != 200:
+                return []
+            data = r.json()
+            cmds = []
+            for upd in data.get("result", []):
+                self._update_offset = max(self._update_offset, int(upd["update_id"]) + 1)
+                msg = upd.get("message") or {}
+                cid = str((msg.get("chat") or {}).get("id", ""))
+                text = (msg.get("text") or "").strip()
+                if cid == self.chat_id and text.startswith("/"):
+                    cmds.append(text.split()[0].lower())
+            return cmds
+        except Exception:
+            return []
+
+    def alert_status(
+        self,
+        uptime_hrs: float,
+        universe_n: int,
+        last_1h: str,
+        last_1d: str,
+        p2_lines: list[str],
+        donch_lines: list[str],
+        stats: dict,
+        top_z_str: str = "",
+    ):
+        p2_block = "\n".join(p2_lines) if p2_lines else "<i>None</i>"
+        donch_block = "\n".join(donch_lines) if donch_lines else "<i>None</i>"
+        z_line = f"\n• <b>Closest 1H |Z|:</b> <code>{top_z_str}</code>" if top_z_str else ""
+        msg = (
+            f"💓 <b>WEEX Dual-Bot Status</b>  {self._mode_tag()}\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"• <b>Uptime:</b> {uptime_hrs:.1f}h | <b>Universe:</b> {universe_n} coins\n"
+            f"• <b>Last 1H / 24H Scan:</b> <code>{last_1h or '—'}</code> / <code>{last_1d or '—'}</code>"
+            f"{z_line}\n\n"
+            f"⚡ <b>[P2-LTF] Open ({len(p2_lines)}):</b>\n{p2_block}\n"
+            f"<i>Closed: {stats.get('p2_trades', 0)} | Realized: ${stats.get('p2_pnl', 0.0):+.2f}</i>\n\n"
+            f"🏔️ <b>[DONCH-HTF] Open ({len(donch_lines)}):</b>\n{donch_block}\n"
+            f"<i>Closed: {stats.get('donch_trades', 0)} | Realized: ${stats.get('donch_pnl', 0.0):+.2f}</i>"
+        )
+        self.send(msg)
